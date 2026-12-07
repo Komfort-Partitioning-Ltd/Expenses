@@ -28,3 +28,45 @@ test('pending users see the permissions screen without fetching expense data', a
 test('all inline website scripts parse', () => {
   for (const match of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) new vm.Script(match[1]);
 });
+
+test('unlock dialog sends the reason and refreshes the editable claim only after success', async () => {
+  const button = { disabled: false };
+  const requests = [], opened = [], messages = [];
+  let reason = '', finance = false, modal = '', closed = false, fail = false;
+  const context = {
+    isFinance: () => finance,
+    openModal: markup => { modal = markup; },
+    val: () => reason,
+    document: { getElementById: () => button },
+    _enc: encodeURIComponent,
+    apiFetch: async (...args) => {
+      assert.equal(button.disabled, true);
+      requests.push(args);
+      if (fail) throw new Error('Claim already locked');
+    },
+    closeModal: () => { closed = true; },
+    toast: (...args) => messages.push(args),
+    openReport: async id => opened.push(id),
+  };
+  vm.createContext(context);
+  vm.runInContext(html.slice(html.indexOf('function unlockReport(id){'), html.indexOf('async function doRename(id){')), context);
+  context.unlockReport('claim');
+  assert.equal(modal, '');
+  finance = true;
+  context.unlockReport('claim');
+  assert.match(modal, /Previous approvals will be cleared/);
+  await context.confirmUnlockReport('claim');
+  assert.equal(requests.length, 0);
+  reason = 'Correct VAT';
+  await context.confirmUnlockReport('claim');
+  assert.equal(JSON.stringify(requests[0]), JSON.stringify(['POST', '/api/reports/claim/unlock', { reason }]));
+  assert.equal(closed, true);
+  assert.deepEqual(opened, ['claim']);
+  assert.equal(button.disabled, false);
+  fail = true; closed = false;
+  await context.confirmUnlockReport('claim');
+  assert.equal(closed, false);
+  assert.equal(opened.length, 1);
+  assert.equal(button.disabled, false);
+  assert.deepEqual(messages.at(-1), ['Claim already locked', 'error']);
+});

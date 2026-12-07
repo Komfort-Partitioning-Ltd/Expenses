@@ -1128,6 +1128,7 @@ async function openReport(id){
   const financeEditing = isFinance() && !ownerEditable && !isLocked && ['unsubmitted','rejected'].includes(r.status);
   const returnForCorrection=isFinance() && ['awaiting_manager','awaiting_finance','awaiting_reimbursement'].includes(r.status) ? `<button class="btn btn-outline" onclick="returnForCorrection('${r.id}')">Return for correction</button>` : '';
   const editable = !isLocked && (ownerEditable || (isFinance() && ['unsubmitted','rejected'].includes(r.status)));
+  const canUnlock = isFinance() && ['awaiting_manager','awaiting_finance','awaiting_reimbursement'].includes(r.status);
   const isCCt = r.type==='creditcard';
   // Quick-approve from the report detail: finance when awaiting_finance, or the assigned manager when awaiting_manager
   const isOwnReport = r.user_id === state.user.id;
@@ -1187,7 +1188,8 @@ async function openReport(id){
     ${approvalTrailHtml(r)}
     ${messagesHtml(r, msgs)}
     <div class="card"><div style="display:flex;gap:10px;flex-wrap:wrap">
-      ${ownerEditable ? `<button class="btn btn-success" onclick="submitReport('${r.id}')" ${t.count?'':'disabled'}>Submit for approval</button>`:''}
+      ${editable ? `<button class="btn btn-success" onclick="submitReport('${r.id}')" ${t.count?'':'disabled'}>Submit for approval</button>`:''}
+      ${canUnlock ? `<button class="btn btn-outline" onclick="unlockReport('${r.id}')">Unlock for editing</button>`:''}
       ${editable ? `<button class="btn btn-outline" onclick="renameReport('${r.id}')">Rename</button>
       <button class="btn btn-danger" onclick="deleteReport('${r.id}')">Delete report</button>`:''}
       ${approveStage ? `<button class="btn btn-success" onclick="approveReport('${r.id}','${approveStage}')">Approve</button>`:''}
@@ -1293,6 +1295,26 @@ async function renameReport(id){
   const r = await idbGet('reports', id);
   openModal(`<h2>Rename report</h2><div class="form-group"><input id="rn-title" value="${esc(r.title)}"></div>
     <div class="modal-actions"><button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-primary" onclick="doRename('${id}')">Save</button></div>`);
+}
+function unlockReport(id){
+  if (!isFinance()) return;
+  openModal(`<h2>Unlock for editing</h2>
+    <p>This returns the claim to draft so finance and the employee can amend it. Previous approvals will be cleared and the claim must be submitted for approval again.</p>
+    <div class="form-group"><label for="unlock-reason">Reason for unlocking</label><textarea id="unlock-reason" maxlength="4000" required></textarea></div>
+    <div class="modal-actions"><button class="btn btn-outline" onclick="closeModal()">Cancel</button><button id="unlock-submit" class="btn btn-primary" onclick="confirmUnlockReport('${id}')">Unlock claim</button></div>`);
+}
+async function confirmUnlockReport(id){
+  const reason = val('unlock-reason');
+  if (!reason){ toast('Enter a reason for unlocking','error'); return; }
+  const button = document.getElementById('unlock-submit');
+  button.disabled = true;
+  try {
+    await apiFetch('POST', '/api/reports/'+_enc(id)+'/unlock', { reason });
+    closeModal();
+    toast('Claim unlocked — amend it, then submit for approval');
+    await openReport(id);
+  } catch(e){ toast(e.message,'error'); }
+  finally { button.disabled = false; }
 }
 async function doRename(id){ const r=await idbGet('reports',id); r.title=val('rn-title')||r.title; await idbPut('reports',r); closeModal(); openReport(id); }
 async function deleteReport(id){

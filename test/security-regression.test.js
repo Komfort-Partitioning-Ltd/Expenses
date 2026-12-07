@@ -89,6 +89,44 @@ test('ownership, receipts, audit entries, internal stores and identifiers are pr
  assert.equal((await save('users',{...own,approver1_id:'employee'})).status,200);
  assert.equal(store.get('users','employee').approver1_id,'manager');
 });
+test('finance unlocks pending claims with a reason; editing requires fresh approvals',async t=>{
+ const {store,request}=await fixture(t);
+ const report={id:'pending',user_id:'employee',type:'expense',title:'Travel',reference:'KPLEXP-000001',
+  status:'awaiting_finance',submitted_at:'2026-11-17',manager_approved_by:'manager',manager_approved_at:'2026-11-18'};
+ const line={id:'pending-line',report_id:'pending',line_type:'expense',line_date:'2026-11-17',amount:100};
+ store.put('reports',report.id,report);store.put('lines',line.id,line);
+ const unlock=(who,reason)=>request('POST','/api/reports/pending/unlock',who,{reason});
+ for(const who of ['employee','manager','victim']) assert.equal((await unlock(who,'Correction')).status,403);
+ for(const reason of ['', '   ', 'x'.repeat(4001), 123]) assert.equal((await unlock('finance',reason)).status,400);
+ assert.equal(store.get('reports','pending').status,'awaiting_finance');
+ assert.equal((await request('PUT','/api/store/reports','finance',{...report,status:'unsubmitted'})).status,403);
+ assert.equal((await unlock('finance',' Correct amount ')).status,200);
+ const draft=store.get('reports','pending');
+ assert.equal(draft.status,'unsubmitted');assert.equal(draft.reference,report.reference);assert.equal(draft.user_id,'employee');
+ for(const k of ['submitted_at','manager_approved_by','manager_approved_at','finance_approved_by','finance_approved_at','reimbursed_at','payment_run_id','rejected_by','rejected_at','rejection_note']) assert.equal(draft[k],null,k);
+ const audit=store.getAll('audit_log').find(a=>a.action==='report_unlocked');
+ assert.equal(audit.actor_id,'finance');assert.equal(audit.reason,'Correct amount');assert.equal(audit.previous_status,'awaiting_finance');assert.ok(audit.timestamp);
+ assert.equal((await unlock('finance','Again')).status,409);
+ for(const who of ['finance','employee']) assert.equal((await request('PUT','/api/store/lines',who,{...line,amount:200})).status,200);
+ assert.equal((await request('PUT','/api/store/reports','finance',{...draft,status:'awaiting_manager'})).status,200);
+ assert.equal((await request('PUT','/api/store/lines','finance',line)).status,403);
+ assert.equal((await request('PUT','/api/store/reports','finance',{...store.get('reports','pending'),status:'awaiting_reimbursement'})).status,403);
+ assert.equal((await request('PUT','/api/store/reports','manager',{...store.get('reports','pending'),status:'awaiting_finance'})).status,200);
+ assert.equal((await request('PUT','/api/store/reports','finance',{...store.get('reports','pending'),status:'awaiting_reimbursement'})).status,200);
+});
+
+test('unlock supports pending expense and card reports while terminal reports stay locked',async t=>{
+ const {store,request}=await fixture(t);
+ for(const [type,status,expected] of [
+  ['expense','awaiting_manager',200],['expense','awaiting_reimbursement',200],['creditcard','awaiting_finance',200],
+  ['expense','reimbursed',409],['creditcard','approved',409],['expense','rejected',409],['expense','unsubmitted',409]]) {
+  store.put('reports','r',{id:'r',user_id:'employee',type,status,finance_approved_by:'finance'});
+  assert.equal((await request('POST','/api/reports/r/unlock','finance',{reason:'Correct claim'})).status,expected);
+  assert.equal(store.get('reports','r').status,expected===200?'unsubmitted':status);
+ }
+ assert.equal((await request('POST','/api/reports/missing/unlock','finance',{reason:'Correction'})).status,404);
+});
+
 test('valid receipt formats remain accepted; quotes, external URLs and MIME mismatches are rejected',()=>{
  assert.equal(receiptValid({mime:'application/pdf',data:'data:application/pdf;base64,JVBERi0xLjc='}),true);
  for(const mime of ['image/svg+xml','text/html','application/octet-stream']) assert.equal(receiptValid({mime,data:`data:${mime};base64,aGVsbG8=`}),false);
