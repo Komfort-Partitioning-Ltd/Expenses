@@ -17,10 +17,22 @@ let db = null;
 let SQL = null;
 let dirty = false;
 
+// Write to a temporary file, then swap it into place in one step. If the disk is full (or the
+// process dies mid-write) the previous database file is left intact instead of half-written.
+// On failure the changes stay in memory, `dirty` stays set, and the next flush retries.
 function save() {
-  if (!db) return;
-  fs.writeFileSync(DB_PATH, Buffer.from(db.export()));
-  dirty = false;
+  if (!db) return true;
+  const tmp = DB_PATH + '.tmp';
+  try {
+    fs.writeFileSync(tmp, Buffer.from(db.export()));
+    fs.renameSync(tmp, DB_PATH);
+    dirty = false;
+    return true;
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    console.error('DATABASE SAVE FAILED (changes kept in memory, will retry):', e.message);
+    return false;
+  }
 }
 // Flush to disk shortly after writes (debounced by the interval) so a burst of
 // writes doesn't rewrite the file on every call.
@@ -49,24 +61,46 @@ async function initDb() {
 // ── Automatic backups ──
 // Keep a rolling set of dated snapshots of the database file on the persistent
 // disk, so data can be recovered after an accidental bad edit or deletion.
-// A new snapshot is taken on startup and once every 24h; the newest BACKUP_KEEP
-// are retained. For off-site/disaster recovery, download a copy periodically via
-// the finance-only /api/backup endpoint.
+// A new snapshot is taken on startup and once every 24h; up to the newest BACKUP_KEEP
+// (env, default 14) are retained. For off-site/disaster recovery, download a copy
+// periodically via the finance-only /api/backup endpoint.
+//
+// The backups share the disk with the live database, and each is a full copy. Before a
+// snapshot, the oldest are removed until there is room for the new copy AND a spare
+// database-sized gap that save() needs for its temporary file - so backups can never fill
+// the disk and stop the live database being saved. At least one older backup is always kept;
+// if even that leaves too little room, the snapshot is skipped and an error is logged.
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
-const BACKUP_KEEP = 14;
+const BACKUP_KEEP = Math.max(1, Math.floor(Number(process.env.BACKUP_KEEP)) || 14);
+const BACKUP_FILE = /^expenses-\d{4}-\d{2}-\d{2}\.db$/;
+const MiB = 1024 * 1024;
+function freeBytes() {
+  try { const s = fs.statfsSync(DATA_DIR); return s.bavail * s.bsize; } catch (e) { return Infinity; }
+}
 function backupDb() {
   try {
     if (!db) return;
-    save();
+    if (!save()) { console.error('BACKUP SKIPPED: the database could not be saved.'); return; }
     if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
     const stamp = new Date().toISOString().slice(0, 10);
-    fs.copyFileSync(DB_PATH, path.join(BACKUP_DIR, `expenses-${stamp}.db`));
-    const files = fs.readdirSync(BACKUP_DIR)
-      .filter(f => /^expenses-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
-    while (files.length > BACKUP_KEEP) {
-      try { fs.unlinkSync(path.join(BACKUP_DIR, files.shift())); } catch (e) {}
+    const name = `expenses-${stamp}.db`;
+    const older = fs.readdirSync(BACKUP_DIR).filter(f => BACKUP_FILE.test(f) && f !== name).sort();
+    const remove = () => { try { fs.unlinkSync(path.join(BACKUP_DIR, older.shift())); } catch (e) {} };
+    while (older.length > BACKUP_KEEP - 1) remove();
+    const needed = 2 * fs.statSync(DB_PATH).size + 20 * MiB; // the new copy + room for the next save
+    let freedSpace = false;
+    while (older.length > 1 && freeBytes() < needed) { remove(); freedSpace = true; }
+    if (freeBytes() < needed) {
+      console.error(`BACKUP SKIPPED: disk nearly full (${Math.round(freeBytes() / MiB)} MB free, ` +
+        `${Math.round(needed / MiB)} MB needed). Enlarge the disk or move receipts off it.`);
+      return;
     }
-    console.log('DB backup written for', stamp, '(' + files.length + ' kept)');
+    const target = path.join(BACKUP_DIR, name), tmp = target + '.tmp';
+    fs.copyFileSync(DB_PATH, tmp);
+    fs.renameSync(tmp, target);
+    const kept = older.length + 1;
+    console.log('DB backup written for', stamp, `(${kept} kept)`);
+    if (freedSpace) console.warn(`Disk space is low: only ${kept} of ${BACKUP_KEEP} backups fit. Enlarge the disk or move receipts off it.`);
   } catch (e) { console.warn('Backup failed:', e.message); }
 }
 setInterval(backupDb, 24 * 60 * 60 * 1000).unref();
