@@ -5,7 +5,7 @@ tunnel: <TUNNEL-UUID>
 credentials-file: C:\Users\<you>\.cloudflared\<TUNNEL-UUID>.json
 
 ingress:
-  - hostname: expenses.example.co.uk
+  - hostname: komfortexpenses.co.uk
     service: http://127.0.0.1:3000
     originRequest:
       # Receipt uploads are base64 in JSON and can be several MB.

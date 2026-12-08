@@ -573,4 +573,10 @@ store.initDb().then(() => {
       (setupKeyHash ? 'reachable REMOTELY with the setup key. Remove ADMIN_SETUP_KEY once Microsoft accounts are linked.'
                     : 'on this machine only. Set ADMIN_LOGIN_ENABLED=false after set-up.'));
   });
+  // Changes are flushed to disk every few seconds; save them before exiting on Ctrl+C, a Render
+  // redeploy (SIGTERM) or Ctrl+Break, so stopping the server never loses the latest edits.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(signal, () => {
+    console.log(`${signal} received: saving the database and stopping.`);
+    process.exit(store.save() === false ? 1 : 0);
+  });
 }).catch(err => { console.error('Failed to start:', err); process.exit(1); });

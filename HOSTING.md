@@ -1,191 +1,179 @@
-# Hosting Komfort Expenses on a Cloudflare Tunnel
+# Hosting Komfort Expenses on a company server with a Cloudflare Tunnel
 
-This replaces the Render deployment. The app runs on a company Windows machine, listens only on
-`127.0.0.1:3000`, and is published at your own domain through a Cloudflare Tunnel. No inbound
-firewall ports are opened. Sign-in is Microsoft Entra only (see `MICROSOFT-SIGNIN.md`).
+This moves the live site, **https://komfortexpenses.co.uk**, from Render to a company Windows server.
+The app listens only on `127.0.0.1:3000` on the server and is published through a Cloudflare Tunnel:
+the server connects *out* to Cloudflare, so no inbound firewall ports are opened.
 
-Below, `expenses.example.co.uk` stands for your real hostname.
+The web address stays the same, so the Microsoft Entra app registration, `APP_URL`, email links and
+the Android app all keep working unchanged. Everyone's Microsoft account links are stored in the
+database, so they come across with it.
 
-> **Deploying to Render instead (or first)?** See [Running on Render](#running-on-render) at the end.
+**Order of work** (each stage can be done on a different day; the live site stays on Render until step 8):
 
-## 1. Prerequisites
+1. Prepare the server · 2. Install the app · 3. Settings · 4. Practice database · 5. Install and check ·
+6. Move the domain's DNS to Cloudflare · 7. Practice run on a test address · 8. Switchover · 9. Afterwards
 
-- An always-on Windows machine with **Node.js 22.13 or newer** (`node --version`).
-- The domain added to a Cloudflare account, with its nameservers pointed at Cloudflare.
-- Entra admin rights (or someone who has them) for the app registration.
+## 1. Prepare the server
 
-## 2. Microsoft Entra app registration
+- **Ideally a dedicated Windows VM** on its own network segment, rather than a file server: if the app
+  were ever compromised, nothing else of value is on that machine. If it must share a server, the app
+  still runs under the low-privilege built-in **LOCAL SERVICE** account (not SYSTEM), which can't use the
+  server's credentials to reach other network shares.
+- **Node.js 22 LTS or newer** (nodejs.org, the Windows installer). Check with `node --version` in a new PowerShell.
+- **Git for Windows** (git-scm.com).
+- A drive included in the **server backups** for the data folder, e.g. `D:\KomfortExpenses\data`.
+  It must not be inside a staff file share: it holds everyone's claims and receipts.
+- Optional check that tunnels work from this server: `powershell -ExecutionPolicy Bypass -File deploy\test-tunnel.ps1`.
 
-Entra admin centre → App registrations → New registration:
+## 2. Install the app
 
-- Supported account types: **Single tenant**
-- Redirect URI (platform **Web**): `https://expenses.example.co.uk/api/auth/microsoft/callback`
-
-Then Certificates & secrets → New client secret, and note the **Directory (tenant) ID**,
-**Application (client) ID** and the secret **Value**. No API permissions beyond the default
-`openid profile` are needed. If you already registered an app for local testing, you can add
-the HTTPS redirect URI to that same registration instead.
-
-## 3. Install the app
+In an **elevated** PowerShell ("Run as administrator"):
 
 ```powershell
-cd C:\KomfortExpenses\app          # wherever this repo is checked out
+git clone https://github.com/Komfort-Partitioning-Ltd/Expenses.git C:\KomfortExpenses\app
+cd C:\KomfortExpenses\app
+git checkout backup/live-before-entra      # the branch the live site runs
 npm ci
 npm test
-copy .env.example .env
-notepad .env                        # fill in JWT_SECRET, MICROSOFT_*, APP_URL, mail settings, DATA_DIR
 ```
 
-Generate `JWT_SECRET` with
-`node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
+If Git refuses with "detected dubious ownership", run the command it suggests
+(`git config --global --add safe.directory C:/KomfortExpenses/app`).
 
-Copy the mail settings (`GRAPH_*` or `SMTP_*`) from the Render dashboard → Environment.
+## 3. Settings (`.env`)
 
-## 4. Move the data off Render
+```powershell
+copy .env.example .env
+notepad .env
+```
 
-1. Sign in to the **current live site** (Render) as a finance user. The site has a finance-only
-   `/api/backup` endpoint but no button for it, so open the browser console (F12 → Console) and run:
+| Setting | Value |
+|---|---|
+| `HOST` / `PORT` | leave as `127.0.0.1` / `3000` |
+| `DATA_DIR` | e.g. `D:\KomfortExpenses\data` |
+| `JWT_SECRET` | a **new** value: `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`. Everyone signs in again once after the switch. |
+| `MICROSOFT_TENANT_ID`, `MICROSOFT_CLIENT_ID`, `MICROSOFT_CLIENT_SECRET` | copy from Render → the service → **Environment** |
+| `MICROSOFT_REDIRECT_URI` | `https://komfortexpenses.co.uk/api/auth/microsoft/callback` |
+| `APP_URL` | `https://komfortexpenses.co.uk` |
+| `GRAPH_*` (or `SMTP_*`) | copy from Render. **Leave empty for the practice run** (step 7) so test actions don't email staff. |
+| `ADMIN_LOGIN_ENABLED` | `false` (not needed: accounts are already linked) |
+
+The install script (step 5) restricts `.env` so only administrators and the app can read it: it contains secrets.
+
+## 4. Practice database
+
+1. Download a copy from the live site: sign in at https://komfortexpenses.co.uk as a finance user,
+   press F12 → **Console**, paste and press Enter:
 
    ```js
-   fetch('/api/backup', { headers: { Authorization: 'Bearer ' + localStorage.getItem('exp_token') } })
-     .then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); })
-     .then(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
-                  a.download = 'expenses-system.db'; a.click(); });
+   fetch('/api/backup',{headers:{Authorization:'Bearer '+localStorage.getItem('exp_token')}})
+     .then(r=>{if(!r.ok)throw new Error('Download failed: '+r.status);return r.blob();})
+     .then(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);
+       a.download='komfort-expenses-backup-'+new Date().toISOString().slice(0,10)+'.db';a.click();});
    ```
-2. Move the downloaded `expenses-system.db` into the `DATA_DIR` folder from `.env`.
-3. Do this as close to the cutover as possible; anything entered on Render afterwards will not
-   come across. Consider telling staff to pause entries for the switchover window.
+   (If Chrome warns about pasting, type `allow pasting` first.)
+2. Check it's complete (prints only record counts): `node deploy\check-database.js <path to the downloaded file>`
+3. Copy it into `DATA_DIR` and **rename it to `expenses-system.db`**.
 
-## 5. Admin set-up sign-in (break-glass)
+For now this is a practice copy: at the switchover (step 8) it is replaced with a fresh one.
 
-With `ADMIN_LOGIN_ENABLED=true` in `.env`, open **http://localhost:3000/admin on the server machine**
-and sign in with the `admin` account's password. The page only works on that machine: through the
-tunnel it returns 404, and sessions from it stop working the moment the flag is turned off.
-If you don't know the admin password (e.g. after moving the database), stop the server and run
-`npm run set-admin-password`, which prints a new random one. Use the session to link Microsoft
-accounts (below), then set `ADMIN_LOGIN_ENABLED=false` and restart.
-
-## 6. Link existing users to Microsoft
-
-Existing accounts have no Microsoft identity yet, and because their email already exists the
-auto-creation for `@komfort.co.uk` will **not** take over their account. Link at least one finance
-user before starting the server (server must be stopped):
+## 5. Install and check
 
 ```powershell
-npm run link-user -- <existing-username> <Microsoft-user-Object-ID>
+powershell -ExecutionPolicy Bypass -File deploy\install-app-task.ps1 -CheckOnly   # checks only, changes nothing
+powershell -ExecutionPolicy Bypass -File deploy\install-app-task.ps1              # elevated
 ```
 
-The Object ID is on the user's page in Entra → Users (not the app's Object ID). Once that finance
-user can sign in, link everyone else from **Users → Edit → Microsoft user object ID**.
-Brand-new staff with an `@komfort.co.uk` address get an account automatically with no roles,
-and finance assigns roles under Users.
+The script checks Node, the settings and the database; locks down `.env` and `DATA_DIR` (administrators
+and the app only); and registers a **KomfortExpenses** scheduled task that starts the app at boot as
+LOCAL SERVICE and restarts it if it stops. It finishes by confirming the app answers on
+`http://127.0.0.1:3000`. Logs: `C:\KomfortExpenses\app\logs\server.log` (rotated at 10 MB).
+Re-run it any time you change `.env`.
 
-## 7. Run the app as a background task
+Microsoft sign-in won't complete at `http://127.0.0.1:3000` (Microsoft sends you back to the public
+address); that's tested in step 7.
 
-From an **elevated** PowerShell in the repo folder:
+## 6. Move the domain's DNS to Cloudflare (no downtime)
 
-```powershell
-powershell -ExecutionPolicy Bypass -File deploy\install-app-task.ps1
-```
+The domain stays registered at 123-reg; only its DNS moves. komfortexpenses.co.uk is used only by this
+app, so nothing else is affected.
 
-This registers a `KomfortExpenses` scheduled task that starts at boot as SYSTEM and restarts Node
-if it exits. Logs go to `logs\server.log`. Check it with `curl http://127.0.0.1:3000/`.
+1. Create a free Cloudflare account → **Add a domain** → `komfortexpenses.co.uk` → Free plan.
+2. Cloudflare copies the existing DNS records. Compare them with 123-reg's DNS page and add anything
+   missing. Set the record(s) pointing at Render (`@`, and `www` if used) to **DNS only** (grey cloud)
+   so the live site carries on exactly as now.
+3. In 123-reg → the domain → **Nameservers**, replace them with the two Cloudflare gives you.
+4. Wait until Cloudflare shows the domain as **Active** (usually within a few hours). The site stays on
+   Render throughout.
 
-## 8. Create the Cloudflare Tunnel
+## 7. Practice run on a test address
 
-```powershell
-winget install --id Cloudflare.cloudflared
-cloudflared tunnel login                       # opens a browser; pick the domain
-cloudflared tunnel create komfort-expenses     # prints the tunnel UUID and writes <UUID>.json
-cloudflared tunnel route dns komfort-expenses expenses.example.co.uk
-```
+1. **Create the tunnel:** Cloudflare dashboard → **Zero Trust** → **Networks → Tunnels** → **Create a
+   tunnel** → Cloudflared → name it `komfort-expenses` → choose Windows, and run the
+   `cloudflared.exe service install <token>` command it shows in an elevated PowerShell on the server.
+   (Install `cloudflared` first with `winget install --id Cloudflare.cloudflared`, or the MSI from
+   Cloudflare.) The tunnel shows as **Healthy**. Treat the token like a password.
+2. In the tunnel → **Public hostnames** → add `test.komfortexpenses.co.uk` → service **HTTP** →
+   `127.0.0.1:3000`.
+3. In **Entra** → App registrations → the Expenses app → **Authentication** → add the redirect URI
+   `https://test.komfortexpenses.co.uk/api/auth/microsoft/callback`.
+4. In `.env`, set `APP_URL=https://test.komfortexpenses.co.uk` and
+   `MICROSOFT_REDIRECT_URI=https://test.komfortexpenses.co.uk/api/auth/microsoft/callback`
+   (keep `GRAPH_*` empty), then re-run `deploy\install-app-task.ps1`.
+5. Open https://test.komfortexpenses.co.uk, sign in with Microsoft, and look around: dashboard, a claim,
+   a receipt, the reports. Anything you change here is thrown away at the switchover.
 
-Copy `deploy\cloudflared-config.example.yml` to `%USERPROFILE%\.cloudflared\config.yml`, fill in the
-UUID, credentials path and hostname, then test in the foreground:
+## 8. Switchover
 
-```powershell
-cloudflared tunnel run komfort-expenses
-```
+Pick a quiet time and tell staff the site will be unavailable for about 15 minutes.
 
-Open `https://expenses.example.co.uk` and sign in with Microsoft. When it works, stop it (Ctrl+C) and
-install it as a Windows service (elevated):
+1. **On the server, stop the app:** `powershell -ExecutionPolicy Bypass -File deploy\stop-app.ps1`
+2. **Final download** from the live (Render) site, exactly as in step 4, and check it with
+   `node deploy\check-database.js`. From now on, nothing should be entered on the Render site.
+3. Replace `DATA_DIR\expenses-system.db` with it (renamed to `expenses-system.db`). Delete the practice
+   backups in `DATA_DIR\backups` so they can't be confused with real ones.
+4. In `.env`: set `APP_URL` and `MICROSOFT_REDIRECT_URI` back to `https://komfortexpenses.co.uk/...` and
+   fill in `GRAPH_*` (or `SMTP_*`). Re-run `deploy\install-app-task.ps1`.
+5. **In Cloudflare → DNS:** delete the record(s) pointing at Render for `komfortexpenses.co.uk`
+   (and `www` if used).
+6. **In the tunnel → Public hostnames:** add `komfortexpenses.co.uk` (and `www` if used) →
+   **HTTP** → `127.0.0.1:3000`. Remove the `test` hostname.
+7. Check: open https://komfortexpenses.co.uk (a private window avoids cached sessions), sign in with
+   Microsoft, open a claim, send a test email from Settings, and try the Android app.
+8. **Render:** suspend the service (don't delete it yet: its disk is your rollback copy) and turn off
+   its auto-deploy from GitHub.
+9. In Entra, remove the `test.` redirect URI.
 
-```powershell
-cloudflared service install
-```
+**Rolling back:** stop the app on the server, add the Render DNS record back in Cloudflare (DNS only),
+resume the Render service. Anything entered on the server since the switchover is not on Render: copy
+the server's `expenses-system.db` back over Render's (Render Shell) if needed.
 
-The service runs as SYSTEM and reads its config from
-`C:\Windows\System32\config\systemprofile\.cloudflared\`; copy `config.yml` and the `<UUID>.json`
-there and update `credentials-file` in the copy to point at that folder.
+## 9. Afterwards
 
-(Alternatively, create the tunnel in the Cloudflare Zero Trust dashboard → Networks → Tunnels,
-add a public hostname `expenses.example.co.uk` → `http://127.0.0.1:3000`, and run the
-`cloudflared service install <token>` command it gives you. That skips the config file entirely.)
-
-## 9. Cutover checklist
-
-- [ ] Final backup downloaded from Render and placed in `DATA_DIR`.
-- [ ] Finance user linked; Microsoft sign-in works at the new domain.
-- [ ] `ADMIN_LOGIN_ENABLED=false` in `.env` and the server restarted.
-- [ ] A test email sends (Settings → test email) and its link points at the new domain.
-- [ ] The **Android app**: release builds have the website URL built in. If the domain changes,
-      rebuild the release app with the new URL (`-PkomfortUrl=https://expenses.example.co.uk/`)
-      or point the old hostname at the tunnel.
-- [ ] Suspend the Render service (and disconnect its GitHub auto-deploy) so nobody keeps using it.
-
-## Notes
-
-- **Backups**: the app keeps dated snapshots in `DATA_DIR\backups`. The machine is now the only copy,
-  so make sure `DATA_DIR` is included in the company's regular backups.
-- **Client IPs**: the server trusts `X-Forwarded-For` only from loopback (cloudflared), so rate limits
-  apply per visitor. Override with `TRUST_PROXY` if your setup differs.
-- **Optional extra gate**: Cloudflare Access can put an Entra-login wall in front of the whole hostname.
-  It is not required (the app already requires Entra sign-in), and it complicates the Android app, so
+- **Updates:** push to the `backup/live-before-entra` branch on GitHub, then on the server (elevated):
+  `powershell -ExecutionPolicy Bypass -File deploy\update-app.ps1`. It shows what's new, takes the site
+  offline for a minute or two, updates, runs the tests, and goes back to the previous version by itself
+  if anything fails.
+- **Backups:** the app keeps dated snapshots in `DATA_DIR\backups` (`BACKUP_KEEP` in `.env`, default 14).
+  The server is now the only copy, so `DATA_DIR` must be in the server backups, including off-site.
+- **Keep software updated:** Windows Updates; Node (new LTS releases); `cloudflared`
+  (`winget upgrade Cloudflare.cloudflared`, then `Restart-Service cloudflared`).
+- **Stopping/starting:** `deploy\stop-app.ps1` stops the app (and the tunnel); `Start-ScheduledTask KomfortExpenses`
+  and `Start-Service cloudflared` start them again.
+- **Client IPs:** the server trusts `X-Forwarded-For` only from loopback (cloudflared), so rate limits
+  apply per visitor. Override with `TRUST_PROXY` only if your set-up differs.
+- **Optional extra gate:** Cloudflare Access can require a Microsoft sign-in before anyone reaches the
+  site at all. The app already requires Microsoft sign-in, and Access complicates the Android app, so
   only add it if you want defence in depth for the website.
 
-## Running on Render
+### Files in `deploy\`
 
-The same code runs on the existing Render service (with its 1 GB persistent disk). The server
-detects Render automatically: it listens on all interfaces and trusts Render's proxy for visitor IPs.
-
-### Before deploying
-
-1. **Back up the live database** (step 4 above: the console snippet as a finance user). This is your
-   rollback point; the new version adds messages, audit entries and Microsoft links to the data.
-2. **Entra:** in the app registration → Authentication → Web, add
-   `https://<your-render-address>/api/auth/microsoft/callback` (your custom domain if Render serves one).
-3. **Render → Environment**, add:
-
-   | Key | Value |
-   |---|---|
-   | `NODE_VERSION` | `22` (the app needs Node 22.13+) |
-   | `MICROSOFT_TENANT_ID` | Directory (tenant) ID |
-   | `MICROSOFT_CLIENT_ID` | Application (client) ID |
-   | `MICROSOFT_CLIENT_SECRET` | the secret **Value** |
-   | `MICROSOFT_REDIRECT_URI` | `https://<your-render-address>/api/auth/microsoft/callback` |
-   | `APP_URL` | `https://<your-render-address>` |
-   | `ADMIN_LOGIN_ENABLED` | `true` (temporary) |
-   | `ADMIN_SETUP_KEY` | a long random key (temporary), from `node -e "console.log(require('crypto').randomBytes(36).toString('base64url'))"` |
-
-   Keep the existing `JWT_SECRET`, `DATA_DIR` and mail settings. `JWT_SECRET` must be at least 32
-   characters (Render's generated value is). Keep the key in a password manager, not in email or chat.
-
-### One-time linking
-
-1. Deploy the branch. Everyone's existing password sessions end; only Microsoft sign-in is offered.
-2. Open `https://<your-render-address>/admin`, enter the `admin` username, its password and the setup key.
-   (If you don't know the live `admin` password, ask before deploying; it can't be reset from Render while
-   the server runs.)
-3. **Users → Edit → Microsoft user object ID**: add your own Object ID first, then everyone else's.
-   Duplicate or malformed IDs are refused. New `@komfort.co.uk` staff who sign in unlinked get an account
-   with no roles, which finance then assigns.
-4. Sign out, sign in with Microsoft and confirm you land on your finance account.
-5. **Delete `ADMIN_SETUP_KEY` and set `ADMIN_LOGIN_ENABLED=false`** in Render, then redeploy/restart.
-   `/admin` becomes a 404 and any session opened with the key stops working immediately.
-6. Optional: disable the `admin` user under Users once everyone is linked.
-
-### Rolling back
-
-Redeploy `main` in Render. If you need the data exactly as it was, restore the backup from step 1
-onto the disk (Render Shell → replace `$DATA_DIR/expenses-system.db`, then restart). Note that
-password sign-in will work again for everyone once `main` is running.
+| File | What it does |
+|---|---|
+| `install-app-task.ps1` | Checks the set-up, locks down files, installs/restarts the scheduled task (`-CheckOnly` to only check) |
+| `run-server.ps1` | Run by the task: keeps Node running and writes the rotated log |
+| `stop-app.ps1` | Stops the tunnel and the app after letting it save |
+| `update-app.ps1` | Pulls the latest code, tests it, and rolls back on failure |
+| `check-database.js` | Confirms a database file is complete; prints record counts only |
+| `test-tunnel.ps1` | Checks a tunnel can run from this server, using a temporary dummy page |
+| `cloudflared-config.example.yml` | Only if you manage the tunnel with a config file instead of the dashboard token |
