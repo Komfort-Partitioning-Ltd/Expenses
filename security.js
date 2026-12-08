@@ -6,7 +6,15 @@ const PROTECTED = ['submitted_at','manager_approved_by','manager_approved_at','f
 const finance = u => u.roles?.includes('finance');
 const draft = r => ['unsubmitted','rejected'].includes(r.status);
 const locked = r => r.status === 'reimbursed' || (r.type === 'creditcard' && r.status === 'approved');
-const canEdit = (u,r) => !locked(r) && draft(r) && (finance(u) || r.user_id === u.id);
+// Before the 2nd (finance) approval, finance may amend a claim in place: its status and the
+// manager's approval are kept, so it doesn't go back to the manager. Never their own claim.
+// Once finance approves (awaiting_reimbursement / approved) nobody can edit it.
+const PENDING_FINANCE_EDIT = ['awaiting_manager','awaiting_finance'];
+const canEdit = (u,r) => !locked(r) && (draft(r)
+  ? (finance(u) || r.user_id === u.id)
+  : PENDING_FINANCE_EDIT.includes(r.status) && finance(u) && r.user_id !== u.id);
+// Deleting a whole claim stays limited to drafts.
+const canDelete = (u,r) => draft(r) && canEdit(u,r);
 const canReconcile = (u,r) => !locked(r) && r.type === 'creditcard' && (finance(u) || r.user_id === u.id);
 const safeId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(id);
 
@@ -44,6 +52,7 @@ function reportUpdate(existing, input, user, store) {
   } else if (existing.status === 'awaiting_manager' && next === 'awaiting_finance' && manager) {
     result.manager_approved_by = user.id; result.manager_approved_at = now;
   } else if (existing.status === 'awaiting_finance' && next === (existing.type === 'creditcard' ? 'approved' : 'awaiting_reimbursement') && second) {
+    if (!store.getAll('lines').some(l=>l.report_id===existing.id)) return fail('A claim with no lines cannot be approved.');
     result.finance_approved_by = user.id; result.finance_approved_at = now;
   } else if (next === 'rejected' && ((existing.status === 'awaiting_manager' && manager) || (existing.status === 'awaiting_finance' && second) || (existing.status === 'awaiting_reimbursement' && finance(user)))) {
     if (typeof input.rejection_note!=='string'||!input.rejection_note.trim()||input.rejection_note.length>4000) return fail('A reason of up to 4000 characters is required when returning a report.');
@@ -67,4 +76,4 @@ function reportUpdate(existing, input, user, store) {
   return {record:result};
 }
 function receiptValid(receipt) { return require('./hardening').receiptBytes(receipt)>=0; }
-module.exports={KNOWN_STORES,canEdit,reportUpdate,receiptValid,safeId};
+module.exports={KNOWN_STORES,canEdit,canDelete,reportUpdate,receiptValid,safeId};

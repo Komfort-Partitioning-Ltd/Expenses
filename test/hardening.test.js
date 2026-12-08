@@ -61,7 +61,9 @@ test('approved financial content requires return, correction and renewed approva
  await call('PUT','/api/store/lines','employee',line);
  await call('PUT','/api/store/reports','employee',{...store.get('reports','own'),status:'awaiting_manager'});
  await call('PUT','/api/store/reports','manager',{...store.get('reports','own'),status:'awaiting_finance'});
- assert.equal((await call('PUT','/api/store/lines','finance',{...line,amount:200})).status,403);
+ // Before the 2nd approval finance amends in place; the manager's approval is kept.
+ assert.equal((await call('PUT','/api/store/lines','finance',{...line,amount:200})).status,200);
+ assert.equal(store.get('reports','own').status,'awaiting_finance');assert.equal(store.get('reports','own').manager_approved_by,'manager');
  await call('PUT','/api/store/reports','finance',{...store.get('reports','own'),status:'awaiting_reimbursement'});
  assert.equal((await call('PUT','/api/store/lines','finance',{...line,amount:200})).status,403);
  assert.equal((await call('PUT','/api/store/reports','finance',{...store.get('reports','own'),status:'rejected',rejection_note:'Correct amount'})).status,200);

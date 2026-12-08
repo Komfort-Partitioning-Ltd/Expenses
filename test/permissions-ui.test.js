@@ -29,44 +29,19 @@ test('all inline website scripts parse', () => {
   for (const match of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) new vm.Script(match[1]);
 });
 
-test('unlock dialog sends the reason and refreshes the editable claim only after success', async () => {
-  const button = { disabled: false };
-  const requests = [], opened = [], messages = [];
-  let reason = '', finance = false, modal = '', closed = false, fail = false;
-  const context = {
-    isFinance: () => finance,
-    openModal: markup => { modal = markup; },
-    val: () => reason,
-    document: { getElementById: () => button },
-    _enc: encodeURIComponent,
-    apiFetch: async (...args) => {
-      assert.equal(button.disabled, true);
-      requests.push(args);
-      if (fail) throw new Error('Claim already locked');
-    },
-    closeModal: () => { closed = true; },
-    toast: (...args) => messages.push(args),
-    openReport: async id => opened.push(id),
-  };
+test('finance can edit other people\'s claims until the 2nd approval; owners only while in draft', () => {
+  const context = { state: { user: { id: 'fin', roles: ['finance'] } } };
   vm.createContext(context);
-  vm.runInContext(html.slice(html.indexOf('function unlockReport(id){'), html.indexOf('async function doRename(id){')), context);
-  context.unlockReport('claim');
-  assert.equal(modal, '');
-  finance = true;
-  context.unlockReport('claim');
-  assert.match(modal, /Previous approvals will be cleared/);
-  await context.confirmUnlockReport('claim');
-  assert.equal(requests.length, 0);
-  reason = 'Correct VAT';
-  await context.confirmUnlockReport('claim');
-  assert.equal(JSON.stringify(requests[0]), JSON.stringify(['POST', '/api/reports/claim/unlock', { reason }]));
-  assert.equal(closed, true);
-  assert.deepEqual(opened, ['claim']);
-  assert.equal(button.disabled, false);
-  fail = true; closed = false;
-  await context.confirmUnlockReport('claim');
-  assert.equal(closed, false);
-  assert.equal(opened.length, 1);
-  assert.equal(button.disabled, false);
-  assert.deepEqual(messages.at(-1), ['Claim already locked', 'error']);
+  vm.runInContext(html.slice(html.indexOf('function hasRole('), html.indexOf('function isManager(){')), context);
+  const can = (user_id, status) => context.canEditReport({ user_id, status });
+  for (const status of ['unsubmitted', 'rejected', 'awaiting_manager', 'awaiting_finance']) assert.equal(can('emp', status), true, status);
+  for (const status of ['awaiting_reimbursement', 'approved', 'reimbursed']) assert.equal(can('emp', status), false, status);
+  assert.equal(can('fin', 'awaiting_finance'), false);
+  assert.equal(can('fin', 'unsubmitted'), true);
+  context.state.user = { id: 'emp', roles: ['employee'] };
+  assert.equal(can('emp', 'unsubmitted'), true);
+  assert.equal(can('emp', 'rejected'), true);
+  for (const status of ['awaiting_manager', 'awaiting_finance', 'awaiting_reimbursement']) assert.equal(can('emp', status), false, status);
+  assert.equal(can('other', 'unsubmitted'), false);
+  assert.doesNotMatch(html, /unlockReport|\/unlock'/);
 });

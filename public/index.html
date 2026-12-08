@@ -532,6 +532,15 @@ const state = { user:null, page:null, usersById:{}, currentReportId:null };
 
 function hasRole(role, user){ return ((user||state.user)?.roles||[]).includes(role); }
 function isFinance(){ return hasRole('finance'); }
+// Mirrors canEdit in security.js: drafts are editable by their owner or finance; finance may also
+// amend another person's claim in place until the 2nd (finance) approval, keeping earlier approvals.
+const FINANCE_PENDING_EDIT = ['awaiting_manager','awaiting_finance'];
+function isDraft(r){ return ['unsubmitted','rejected'].includes(r?.status); }
+function canEditReport(r){
+  if (!r) return false;
+  if (isDraft(r)) return isFinance() || r.user_id === state.user.id;
+  return isFinance() && r.user_id !== state.user.id && FINANCE_PENDING_EDIT.includes(r.status);
+}
 function isManager(){ return hasRole('manager'); }
 function isCC(){ return hasRole('credit_card'); }
 function isEmployee(){ return hasRole('employee'); }
@@ -939,7 +948,7 @@ async function saveCurrentLineSilent(){
   const id = nav.ids[nav.idx]; if (!id) return;
   const line = await idbGet('lines', id); if (!line) return;
   const editReport=await idbGet('reports',line.report_id);
-  if(!['unsubmitted','rejected'].includes(editReport?.status))return;
+  if(!canEditReport(editReport))return;
   if (document.getElementById('el-amount')){
     const supplierId = await resolveSupplierInput('el-supplier');
     line.line_date    = val('el-date') || line.line_date;
@@ -1125,10 +1134,10 @@ async function openReport(id){
   const ownerEditable = isOwner && (r.status==='unsubmitted' || r.status==='rejected');
   // Once a report has reached its terminal state it is locked from further amendment by anyone.
   const isLocked = (r.type==='creditcard' && r.status==='approved') || (r.type==='expense' && r.status==='reimbursed');
-  const financeEditing = isFinance() && !ownerEditable && !isLocked && ['unsubmitted','rejected'].includes(r.status);
+  const editable = !isLocked && canEditReport(r);
+  const financeEditing = editable && !ownerEditable;
+  const financePendingEdit = financeEditing && !isDraft(r);
   const returnForCorrection=isFinance() && ['awaiting_manager','awaiting_finance','awaiting_reimbursement'].includes(r.status) ? `<button class="btn btn-outline" onclick="returnForCorrection('${r.id}')">Return for correction</button>` : '';
-  const editable = !isLocked && (ownerEditable || (isFinance() && ['unsubmitted','rejected'].includes(r.status)));
-  const canUnlock = isFinance() && ['awaiting_manager','awaiting_finance','awaiting_reimbursement'].includes(r.status);
   const isCCt = r.type==='creditcard';
   // Quick-approve from the report detail: finance when awaiting_finance, or the assigned manager when awaiting_manager
   const isOwnReport = r.user_id === state.user.id;
@@ -1170,7 +1179,7 @@ async function openReport(id){
     ${r.status==='rejected' ? `<div class="card" style="border-left:5px solid var(--danger)"><strong style="color:var(--danger)">Returned for changes</strong><div class="small">${esc(r.rejection_note)||'No note provided.'} — please amend and resubmit.</div></div>`:''}
     ${isLocked ? `<div class="card" style="border-left:5px solid var(--success)"><strong style="color:var(--success)">🔒 Locked</strong><div class="small">This ${isCCt?'credit-card':'expense'} report has been ${isCCt?'fully approved':'reimbursed'} and is now locked from further amendment.</div></div>` : ''}
     ${isCCt && r.reconciliation?.completed ? `<div class="card" style="border-left:5px solid var(--success)"><strong style="color:var(--success)">✓ Statement reconciled</strong><div class="small">Credit card statement reconciled on ${fmtDate(r.reconciliation.completedAt)}${r.reconciliation.fileName?' · file: '+esc(r.reconciliation.fileName):''}</div></div>` : ''}
-    ${financeEditing ? `<div class="card" style="border-left:5px solid var(--info)"><strong style="color:var(--info)">Finance edit mode</strong><div class="small">You are editing ${esc(owner?.full_name||'this employee')}'s claim (status: ${STATUS_META[r.status]?.label||r.status}). Changes are saved immediately and do not change the approval status.</div></div>`:''}
+    ${financeEditing ? `<div class="card" style="border-left:5px solid var(--info)"><strong style="color:var(--info)">Finance edit mode</strong><div class="small">You are editing ${esc(owner?.full_name||'this employee')}'s claim (status: ${STATUS_META[r.status]?.label||r.status}). Changes are saved immediately and do not change the approval status.${financePendingEdit?` ${r.manager_approved_at?'The manager’s approval is kept — ':''}approve the claim when your amendments are done. Once finance has approved it, it is locked.`:''}</div></div>`:''}
     ${dupBanner}
     <div class="totbar">
       <div class="t"><div class="v">${fmtMoney(t.gross)}</div><div class="l">Total claim</div></div>
@@ -1188,10 +1197,9 @@ async function openReport(id){
     ${approvalTrailHtml(r)}
     ${messagesHtml(r, msgs)}
     <div class="card"><div style="display:flex;gap:10px;flex-wrap:wrap">
-      ${editable ? `<button class="btn btn-success" onclick="submitReport('${r.id}')" ${t.count?'':'disabled'}>Submit for approval</button>`:''}
-      ${canUnlock ? `<button class="btn btn-outline" onclick="unlockReport('${r.id}')">Unlock for editing</button>`:''}
-      ${editable ? `<button class="btn btn-outline" onclick="renameReport('${r.id}')">Rename</button>
-      <button class="btn btn-danger" onclick="deleteReport('${r.id}')">Delete report</button>`:''}
+      ${editable && isDraft(r) ? `<button class="btn btn-success" onclick="submitReport('${r.id}')" ${t.count?'':'disabled'}>Submit for approval</button>`:''}
+      ${editable ? `<button class="btn btn-outline" onclick="renameReport('${r.id}')">Rename</button>`:''}
+      ${editable && isDraft(r) ? `<button class="btn btn-danger" onclick="deleteReport('${r.id}')">Delete report</button>`:''}
       ${approveStage ? `<button class="btn btn-success" onclick="approveReport('${r.id}','${approveStage}')">Approve</button>`:''}
       ${isCCt && isOwner && !isLocked ? `<button class="btn btn-info" onclick="openReconcileModal('${r.id}')">⇆ Reconcile statement${r.reconciliation?.completed?' ✓':''}</button>`:''}
       <button class="btn btn-outline" style="margin-left:auto" onclick="printableReport('${r.id}')">🖨 Print / PDF</button>
@@ -1296,26 +1304,6 @@ async function renameReport(id){
   openModal(`<h2>Rename report</h2><div class="form-group"><input id="rn-title" value="${esc(r.title)}"></div>
     <div class="modal-actions"><button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-primary" onclick="doRename('${id}')">Save</button></div>`);
 }
-function unlockReport(id){
-  if (!isFinance()) return;
-  openModal(`<h2>Unlock for editing</h2>
-    <p>This returns the claim to draft so finance and the employee can amend it. Previous approvals will be cleared and the claim must be submitted for approval again.</p>
-    <div class="form-group"><label for="unlock-reason">Reason for unlocking</label><textarea id="unlock-reason" maxlength="4000" required></textarea></div>
-    <div class="modal-actions"><button class="btn btn-outline" onclick="closeModal()">Cancel</button><button id="unlock-submit" class="btn btn-primary" onclick="confirmUnlockReport('${id}')">Unlock claim</button></div>`);
-}
-async function confirmUnlockReport(id){
-  const reason = val('unlock-reason');
-  if (!reason){ toast('Enter a reason for unlocking','error'); return; }
-  const button = document.getElementById('unlock-submit');
-  button.disabled = true;
-  try {
-    await apiFetch('POST', '/api/reports/'+_enc(id)+'/unlock', { reason });
-    closeModal();
-    toast('Claim unlocked — amend it, then submit for approval');
-    await openReport(id);
-  } catch(e){ toast(e.message,'error'); }
-  finally { button.disabled = false; }
-}
 async function doRename(id){ const r=await idbGet('reports',id); r.title=val('rn-title')||r.title; await idbPut('reports',r); closeModal(); openReport(id); }
 async function deleteReport(id){
   if(!confirm('Delete this report and all its lines? This cannot be undone.')) return;
@@ -1381,7 +1369,7 @@ async function openExpenseLineModal(line){
   // Read-only only applies when a Detailed Review was started by a non-finance user.
   // Add mode and regular Edit (via the line's Edit button) always remain editable.
   const editReport=state.currentReportId?await idbGet('reports',state.currentReportId):null;
-  const canEdit = (!editMode || !window._lineNav?.readOnly) && ['unsubmitted','rejected'].includes(editReport?.status);
+  const canEdit = (!editMode || !window._lineNav?.readOnly) && canEditReport(editReport);
   // Approve report button: shown when stepping through Detailed Review and you've reached the last line
   // AND you're entitled to approve at the report's current stage.
   const nav = window._lineNav;
@@ -1499,7 +1487,7 @@ async function openMileageLineModal(line){
   const companyChecked = line ? !!line.company_car : true;
   const editMode = !!line;
   const editReport=state.currentReportId?await idbGet('reports',state.currentReportId):null;
-  const canEdit = (!editMode || !window._lineNav?.readOnly) && ['unsubmitted','rejected'].includes(editReport?.status);
+  const canEdit = (!editMode || !window._lineNav?.readOnly) && canEditReport(editReport);
   const nav = window._lineNav;
   const onLastLine = editMode && nav && nav.idx === nav.ids.length - 1;
   const approveStageHere = onLastLine && state.currentReportId ? await approveStageFor(state.currentReportId) : null;
@@ -2281,7 +2269,7 @@ async function openDetailedReview(reportId, stage){
   if (stage) window._reviewStage = stage;
   const ids = lines.map(l=>l.id);
   const reviewReport=await idbGet('reports',reportId);
-  window._lineNav = { ids, idx:0, readOnly: !isFinance() || !['unsubmitted','rejected'].includes(reviewReport.status) };
+  window._lineNav = { ids, idx:0, readOnly: !isFinance() || !canEditReport(reviewReport) };
   const first = lines[0];
   if (first.line_type === 'mileage') openMileageLineModal(first);
   else openExpenseLineModal(first);

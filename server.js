@@ -11,7 +11,7 @@ const crypto = require('crypto');
 const store = require('./database');
 const mailer = require('./mailer');
 const { installMicrosoftAuth, UUID } = require('./microsoft-auth');
-const { KNOWN_STORES, canEdit, reportUpdate, receiptValid, safeId } = require('./security');
+const { KNOWN_STORES, canEdit, canDelete, reportUpdate, receiptValid, safeId } = require('./security');
 
 const { validateLine, structuralError, directoryUser, fingerprint, rateLimit, auditChanges, receiptBytes, MAX_USER_RECEIPT_BYTES } = require('./hardening');
 const app = express();
@@ -222,27 +222,6 @@ function reportMessages(reportId) {
   return store.getAll('messages').filter(m => m.report_id === reportId)
     .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
 }
-app.post('/api/reports/:id/unlock', auth, (req, res) => {
-  if (!role(req.user, 'finance')) return res.status(403).json({ error: 'Finance only' });
-  const report = store.get('reports', req.params.id);
-  if (!report) return res.status(404).json({ error: 'Report not found' });
-  if (!['awaiting_manager', 'awaiting_finance', 'awaiting_reimbursement'].includes(report.status))
-    return res.status(409).json({ error: 'Only claims awaiting approval or reimbursement can be unlocked.' });
-  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
-  if (!reason || reason.length > 4000)
-    return res.status(400).json({ error: 'Enter an unlock reason of up to 4000 characters.' });
-  const updated = { ...report, status: 'unsubmitted' };
-  for (const key of ['submitted_at', 'manager_approved_by', 'manager_approved_at',
-    'finance_approved_by', 'finance_approved_at', 'reimbursed_at', 'payment_run_id',
-    'rejected_by', 'rejected_at', 'rejection_note']) updated[key] = null;
-  store.put('reports', report.id, updated);
-  recordAudit(req.user, 'report_unlocked', { report_id: report.id, reason,
-    previous_status: report.status, status: updated.status,
-    previous_manager_approved_by: report.manager_approved_by || null,
-    previous_finance_approved_by: report.finance_approved_by || null });
-  store.save?.();
-  res.json({ ok: true });
-});
 app.get('/api/reports/:id/messages', auth, (req, res) => {
   const report = store.get('reports', req.params.id);
   if (!report || !canReadReport(req.user, report)) return res.status(404).json({ error: 'Report not found' });
@@ -519,7 +498,8 @@ app.put('/api/store/:store', auth, (req, res) => {
   const key = obj[kf];
   store.put(s, key, obj);
   if(s==='users') store.save?.();
-  recordAudit(user, s + '_saved', { store: s, record_id: String(key), changes:auditChanges(previousRecord,obj), ...(s === 'reports' ? { previous_status: prevReport?.status || null, status: obj.status } : {}) });
+  recordAudit(user, s + '_saved', { store: s, record_id: String(key), changes:auditChanges(previousRecord,obj), ...(s === 'reports' ? { previous_status: prevReport?.status || null, status: obj.status } : {}),
+    ...(s === 'lines' ? { report_id: obj.report_id, report_status: store.get('reports', obj.report_id)?.status || null } : {}) });
   if (s === 'reports') {
     const was = prevReport || {};
     const awaiting = st => st === 'awaiting_manager' || st === 'awaiting_finance';
@@ -551,7 +531,7 @@ app.delete('/api/store/:store/:key', auth, (req, res) => {
   }
   if (s === 'reports') {
     const rep = store.get('reports', key);
-    if (rep && !canEdit(user, rep)) return res.status(403).json({ error: 'Forbidden' });
+    if (rep && !canDelete(user, rep)) return res.status(403).json({ error: 'Forbidden' });
   }
   if (s === 'lines') {
     const l = store.get('lines', key);
