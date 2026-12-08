@@ -146,3 +146,14 @@ test('server refuses to start with an absent or known fallback signing secret',(
  for(const env of [{},{JWT_SECRET:'x'},{JWT_SECRET:'expenses-dev-secret-change-me'}]) assert.throws(()=>
   vm.runInNewContext(fs.readFileSync(source,'utf8'),{require:name=>name==='./database'?{}:name==='./mailer'?{}:realRequire(name),process:{env},__dirname:path.dirname(source),console}),/Configure JWT_SECRET/);
 });
+test('line lookups only return lines of claims the user may read',async t=>{
+ const {store,request}=await fixture(t);
+ store.put('reports','mine',{id:'mine',user_id:'employee',type:'expense',status:'unsubmitted'});
+ store.put('lines','mine-line',{id:'mine-line',report_id:'mine',line_type:'expense',line_date:'2026-11-17',amount:5});
+ for(const url of ['/api/store/lines/index/report_id/victim-report','/api/store/lines/index/report_id/missing'])
+  assert.deepEqual((await request('GET',url,'employee')).body,[]);
+ assert.deepEqual((await request('GET','/api/store/lines/index/report_id/mine','employee')).body.map(l=>l.id),['mine-line']);
+ for(const url of ['/api/store/lines','/api/store/lines?light=1'])
+  assert.deepEqual((await request('GET',url,'employee')).body.map(l=>l.id),['mine-line']);
+ assert.deepEqual((await request('GET','/api/store/lines?light=1','finance')).body.map(l=>l.id).sort(),['mine-line','victim-line']);
+});

@@ -361,25 +361,36 @@ app.use('/api/store', (req, res, next) => {
 });
 
 // ── Read scoping ──
-function scopedGetAll(user, s) {
+function scopedGetAll(user, s, { light = false } = {}) {
+  if (s === 'lines') {
+    // Work out which claims this user can read once, not once per line. ?light=1 leaves out
+    // receipt images (counts are kept), which is all that lists, totals and reports need.
+    const readable = new Set(store.getAll('reports').filter(r => canReadReport(user, r)).map(r => r.id));
+    const lines = light && store.getAllLightLines ? store.getAllLightLines() : store.getAll('lines');
+    return lines.filter(l => readable.has(l.report_id));
+  }
   const all = store.getAll(s);
   if (s === 'users') return all.map(u=>directoryUser(user,u));
   if (s === 'reports') return all.filter(r => canReadReport(user, r));
-  if (s === 'lines') return all.filter(l => {
-    const rep = store.get('reports', l.report_id);
-    return rep && canReadReport(user, rep);
-  });
   if (FINANCE_ONLY_READ.includes(s)) return role(user, 'finance') ? all : [];
   return all; // reference data + settings: any authenticated user
 }
 
 // ── Generic store API (mirrors idbGetAll / idbGet / idbPut / idbDelete / idbByIndex) ──
 app.get('/api/store/:store', auth, (req, res) => {
-  res.json(scopedGetAll(req.user, req.params.store));
+  res.json(scopedGetAll(req.user, req.params.store, { light: req.query.light === '1' }));
 });
 
 app.get('/api/store/:store/index/:field/:value', auth, (req, res) => {
   const { store: s, field, value } = req.params;
+  if (s === 'lines' && field === 'report_id') {
+    // One claim's lines via the report_id index, instead of scanning every line in the database.
+    const rep = store.get('reports', value);
+    if (!rep || !canReadReport(req.user, rep)) return res.json([]);
+    const light = req.query.light === '1';
+    return res.json(store.linesForReport ? store.linesForReport(value, light)
+      : store.getAll('lines').filter(l => String(l.report_id) === String(value)));
+  }
   const rows = scopedGetAll(req.user, s).filter(r => String(r[field]) === String(value));
   res.json(rows);
 });

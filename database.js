@@ -24,7 +24,7 @@ function save() {
 }
 // Flush to disk shortly after writes (debounced by the interval) so a burst of
 // writes doesn't rewrite the file on every call.
-setInterval(() => { if (dirty) save(); }, 4000);
+setInterval(() => { if (dirty) save(); }, 4000).unref(); // unref: never keeps the process alive on its own (the HTTP server does)
 
 async function initDb() {
   if (db) return db;
@@ -38,6 +38,8 @@ async function initDb() {
     PRIMARY KEY (store, key)
   )`);
   db.run(`CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
+  // Finds a claim's lines without reading every line (and every receipt image) in the database.
+  db.run(`CREATE INDEX IF NOT EXISTS idx_lines_report ON records(json_extract(data,'$.report_id')) WHERE store='lines'`);
   seedBootstrapAdmin();
   save();
   backupDb();          // take a snapshot on every startup
@@ -67,7 +69,7 @@ function backupDb() {
     console.log('DB backup written for', stamp, '(' + files.length + ' kept)');
   } catch (e) { console.warn('Backup failed:', e.message); }
 }
-setInterval(backupDb, 24 * 60 * 60 * 1000);
+setInterval(backupDb, 24 * 60 * 60 * 1000).unref();
 
 // ── Generic record access ──
 function getAll(store) {
@@ -85,6 +87,27 @@ function get(store, key) {
   if (stmt.step()) out = JSON.parse(stmt.getAsObject().data);
   stmt.free();
   return out;
+}
+function rows(sql, params) {
+  const stmt = db.prepare(sql);
+  stmt.bind(params);
+  const out = [];
+  while (stmt.step()) out.push(JSON.parse(stmt.get()[0]));
+  stmt.free();
+  return out;
+}
+// Receipts are stored inline as base64 images (up to 8 MB each). Lists, totals and reports only
+// need to know how many there are, so "light" lines keep each receipt's name/mime but drop its data.
+// The stripping happens inside SQLite, so the images are never parsed into JavaScript.
+const LIGHT_LINE = `CASE WHEN json_type(data,'$.receipts')='array'
+  THEN json_set(data,'$.receipts',json((SELECT json_group_array(json_remove(value,'$.data')) FROM json_each(data,'$.receipts'))))
+  ELSE data END`;
+function getAllLightLines() {
+  return rows(`SELECT ${LIGHT_LINE} FROM records WHERE store = 'lines'`, []);
+}
+// Uses idx_lines_report: the expression must match the index exactly.
+function linesForReport(reportId, light = false) {
+  return rows(`SELECT ${light ? LIGHT_LINE : 'data'} FROM records WHERE store = 'lines' AND json_extract(data,'$.report_id') = ?`, [String(reportId)]);
 }
 function put(store, key, obj) {
   db.run('INSERT OR REPLACE INTO records (store, key, data) VALUES (?,?,?)',
@@ -139,4 +162,4 @@ function seedBootstrapAdmin() {
   console.log('──────────────────────────────────────────────');
 }
 
-module.exports = { initDb, getAll, get, put, del, nextCounter, save, backupDb, DB_PATH, BACKUP_DIR };
+module.exports = { initDb, getAll, get, put, del, getAllLightLines, linesForReport, nextCounter, save, backupDb, DB_PATH, BACKUP_DIR };

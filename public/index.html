@@ -765,6 +765,18 @@ function tabGroup(status){
 
 // ── Totals ──
 async function reportLines(reportId){ return idbByIndex('lines','report_id',reportId); }
+// Lists, totals and reports don't need receipt images (up to 8 MB each), only the count. These fetch
+// every line the user can see in ONE request, with receipt data left out (name/mime kept, so counts work).
+// Use reportLines() when the receipts themselves are needed (viewing, editing, printing a claim).
+function idbGetAllLightLines(){ return apiFetch('GET', '/api/store/lines?light=1'); }
+async function lightLinesByReport(){
+  const byReport = new Map();
+  for (const l of await idbGetAllLightLines() || []){
+    if (!byReport.has(l.report_id)) byReport.set(l.report_id, []);
+    byReport.get(l.report_id).push(l);
+  }
+  return byReport;
+}
 function lineTotals(lines){
   let gross=0, vat=0, miles=0;
   lines.forEach(l=>{ gross+=Number(l.amount)||0; vat+=Number(l.vat_amount)||0; if(l.line_type==='mileage') miles+=Number(safeNumber(l.distance_miles))||0; });
@@ -785,8 +797,9 @@ function _isDuplicate(a, b){
 }
 async function findDuplicateMatch(line, ownerId){
   const reports = await idbByIndex('reports', 'user_id', ownerId);
+  const byReport = await lightLinesByReport();
   for (const r of reports){
-    for (const l of await idbByIndex('lines', 'report_id', r.id)){
+    for (const l of byReport.get(r.id) || []){
       if (l.id === line.id) continue;
       if (_isDuplicate(line, l)) return { line:l, report:r };
     }
@@ -796,7 +809,8 @@ async function findDuplicateMatch(line, ownerId){
 async function findDuplicatesFor(targetLines, ownerId){
   const reports = await idbByIndex('reports', 'user_id', ownerId);
   const all = [];
-  for (const r of reports) for (const l of await idbByIndex('lines', 'report_id', r.id)) all.push({ l, r });
+  const byReport = await lightLinesByReport();
+  for (const r of reports) for (const l of byReport.get(r.id) || []) all.push({ l, r });
   const out = new Map();
   for (const t of targetLines){
     for (const { l, r } of all){
@@ -820,7 +834,8 @@ function recentTaxYears(n=4){ const cur=taxYearOf(today()); const sy=Number(cur.
 async function allMileageLinesFor(userId){
   const reports = await idbByIndex('reports','user_id',userId);
   const out=[];
-  for (const r of reports){ for (const l of await reportLines(r.id)){ if(l.line_type==='mileage'){ l._report=r; out.push(l); } } }
+  const byReport = await lightLinesByReport();
+  for (const r of reports){ for (const l of byReport.get(r.id) || []){ if(l.line_type==='mileage'){ l._report=r; out.push(l); } } }
   return out;
 }
 // Cumulative APPROVED (own-car) miles in the tax year before a given claim date — used for the 10k split.
@@ -1028,7 +1043,8 @@ function downloadExcel(filename, sheetName, headers, rows, title){
 // ═══════════════════════════════════════════════
 async function renderDashboard(c){
   const reports = await idbGetAll('reports');
-  const all = []; for (const r of reports){ r._t = lineTotals(await reportLines(r.id)); all.push(r); }
+  const byReport = await lightLinesByReport();
+  const all = reports.map(r => { r._t = lineTotals(byReport.get(r.id) || []); return r; });
   const exp = all.filter(r=>r.type==='expense');
   const awaitingFin = all.filter(r=>r.status==='awaiting_finance');
   const awaitingReimb = exp.filter(r=>r.status==='awaiting_reimbursement');
@@ -1069,7 +1085,8 @@ async function renderDashboard(c){
 async function renderReportList(c, type){
   const isCCt = type==='creditcard';
   const mine = (await idbByIndex('reports','user_id',state.user.id)).filter(r=>r.type===type);
-  for (const r of mine) r._t = lineTotals(await reportLines(r.id));
+  const byReport = await lightLinesByReport();
+  for (const r of mine) r._t = lineTotals(byReport.get(r.id) || []);
   const tabsDef = isCCt
     ? [['unsubmitted','Unsubmitted'],['awaiting','Awaiting Approval'],['approved','Approved']]
     : [['unsubmitted','Unsubmitted'],['awaiting','Awaiting Approval'],['reimbursement','Awaiting Reimbursement'],['reimbursed','Reimbursed']];
@@ -2136,6 +2153,7 @@ async function exportMileageTracker(ty, userId){
 // ═══════════════════════════════════════════════
 async function renderApprovals(c){
   const reports = await idbGetAll('reports');
+  const byReport = await lightLinesByReport();
   const fin = isFinance();
   const queue = []; const decided = [];
   for (const r of reports){
@@ -2143,7 +2161,7 @@ async function renderApprovals(c){
     const owner = state.usersById[r.user_id];
     const canSee = (owner?.approver1_id === state.user.id) || fin;
     if (!canSee) continue;
-    r._t = lineTotals(await reportLines(r.id));
+    r._t = lineTotals(byReport.get(r.id) || []);
     if (r.status==='awaiting_manager') queue.push(r);
     else if (r.manager_approved_by === state.user.id) decided.push(r);
   }
@@ -2164,10 +2182,11 @@ async function renderApprovals(c){
 }
 async function renderFinanceApprovals(c){
   const reports = await idbGetAll('reports');
+  const byReport = await lightLinesByReport();
   const queue = []; const blocked = [];
   for (const r of reports){
     if (r.status !== 'awaiting_finance') continue;
-    r._t = lineTotals(await reportLines(r.id));
+    r._t = lineTotals(byReport.get(r.id) || []);
     // Finance user can approve unless they are the owner OR they already did the 1st approval
     if (r.user_id === state.user.id) { blocked.push({r, why:'own report'}); continue; }
     if (r.manager_approved_by === state.user.id) { blocked.push({r, why:'you did the 1st approval'}); continue; }
@@ -2293,7 +2312,8 @@ async function rejectReport(id){
 // ═══════════════════════════════════════════════
 async function renderAllClaims(c){
   const reports = await idbGetAll('reports');
-  for (const r of reports) r._t = lineTotals(await reportLines(r.id));
+  const byReport = await lightLinesByReport();
+  for (const r of reports) r._t = lineTotals(byReport.get(r.id) || []);
   const users = (await idbGetAll('users')).sort((a,b)=>a.full_name.localeCompare(b.full_name));
   const fOwner = window._acOwner||''; const fStatus = window._acStatus||''; const fType = window._acType||'';
   let rows = reports;
@@ -2328,7 +2348,8 @@ async function renderAllClaims(c){
 async function renderPaymentRuns(c){
   const reports = await idbGetAll('reports');
   const due = [];
-  for (const r of reports){ if (r.type==='expense' && r.status==='awaiting_reimbursement'){ r._t=lineTotals(await reportLines(r.id)); due.push(r); } }
+  const byReport = await lightLinesByReport();
+  for (const r of reports){ if (r.type==='expense' && r.status==='awaiting_reimbursement'){ r._t=lineTotals(byReport.get(r.id) || []); due.push(r); } }
   const runs = (await idbGetAll('payment_runs')).sort((a,b)=>(b.created_at||'').localeCompare(a.created_at||''));
   const dueTotal = round2(due.reduce((s,r)=>s+r._t.gross,0));
   setTopbar(due.length?`<button class="btn btn-accent" onclick="createPaymentRun()">Create payment run (${due.length})</button>`:'');
@@ -2364,7 +2385,8 @@ async function nextPaymentRunReference(){
 async function createPaymentRun(){
   const reports = await idbGetAll('reports');
   const due = [];
-  for (const r of reports){ if (r.type==='expense' && r.status==='awaiting_reimbursement'){ r._t=lineTotals(await reportLines(r.id)); due.push(r); } }
+  const byReport = await lightLinesByReport();
+  for (const r of reports){ if (r.type==='expense' && r.status==='awaiting_reimbursement'){ r._t=lineTotals(byReport.get(r.id) || []); due.push(r); } }
   if(!due.length){ toast('Nothing to pay','error'); return; }
   const total = round2(due.reduce((s,r)=>s+r._t.gross,0));
   const ref = await nextPaymentRunReference();
@@ -2380,7 +2402,8 @@ async function createPaymentRun(){
 async function confirmPaymentRun(){
   const reports = await idbGetAll('reports');
   const due = [];
-  for (const r of reports){ if (r.type==='expense' && r.status==='awaiting_reimbursement'){ r._t=lineTotals(await reportLines(r.id)); due.push(r); } }
+  const byReport = await lightLinesByReport();
+  for (const r of reports){ if (r.type==='expense' && r.status==='awaiting_reimbursement'){ r._t=lineTotals(byReport.get(r.id) || []); due.push(r); } }
   const total = round2(due.reduce((s,r)=>s+r._t.gross,0));
   const runId = uuid();
   const runDate = val('pr-date') || today();
@@ -2420,7 +2443,7 @@ async function exportPaymentRun(id){
 // ═══════════════════════════════════════════════
 async function renderAnalytics(c){
   const reports = await idbGetAll('reports');
-  const allLines = await idbGetAll('lines');
+  const allLines = await idbGetAllLightLines();
   const cats = await refAll('categories'); const depts = await refAll('departments'); const sups = await refAll('suppliers'); const vats = await refAll('vat_rates');
   const linesByReport = {}; allLines.forEach(l=>{ (linesByReport[l.report_id]=linesByReport[l.report_id]||[]).push(l); });
   // Aggregations — track net, VAT and gross per key
@@ -2463,7 +2486,7 @@ async function renderAnalytics(c){
 async function drillAgg(kind, encKey){
   const key = decodeURIComponent(encKey);
   const reports = await idbGetAll('reports'); const rById={}; reports.forEach(r=>rById[r.id]=r);
-  const lines = await idbGetAll('lines'); const cats = await refAll('categories'); const depts = await refAll('departments'); const sups = await refAll('suppliers');
+  const lines = await idbGetAllLightLines(); const cats = await refAll('categories'); const depts = await refAll('departments'); const sups = await refAll('suppliers');
   const match = (l)=>{ const r=rById[l.report_id]||{}; const owner=state.usersById[r.user_id];
     if(kind==='user') return r.user_id===key;
     if(kind==='cat'){ const ck=l.line_type==='mileage'?'Mileage':(cats.find(x=>x.id===l.category_id)?.name||'Uncategorised'); return ck===key; }
@@ -2496,7 +2519,7 @@ function exportAgg(which){
 }
 async function exportAllLines(){
   const reports = await idbGetAll('reports'); const rById={}; reports.forEach(r=>rById[r.id]=r);
-  const lines = await idbGetAll('lines');
+  const lines = await idbGetAllLightLines();
   const cats = await refAll('categories'); const sups = await refAll('suppliers'); const vats = await refAll('vat_rates');
   const headers = ['Reference','Report','Employee','Status','Type','Date','Supplier/Journey','Category','Nominal','Dept','VAT rate','Net','VAT','Gross','Description','Vehicle','Reg','Miles'];
   const rows = lines.map(l=>{ const r=rById[l.report_id]||{}; const owner=state.usersById[r.user_id]; const cat=cats.find(c=>c.id===l.category_id);
@@ -2520,7 +2543,7 @@ async function renderGlReport(c){
   const typeFilter = ['expense','creditcard'].includes(window._glType) ? window._glType : '';
 
   const reports = await idbGetAll('reports');
-  const allLines = await idbGetAll('lines');
+  const allLines = await idbGetAllLightLines();
   const linesByReport = {}; allLines.forEach(l => (linesByReport[l.report_id] = linesByReport[l.report_id] || []).push(l));
   const cats = await refAll('categories'); const depts = await refAll('departments'); const locs = await refAll('locations'); const sups = await refAll('suppliers'); const vats = await refAll('vat_rates');
   const mileageCat = cats.find(c => c.name === 'Mileage');
@@ -2943,7 +2966,7 @@ async function renderCcReport(c){
   if (!fin) document.getElementById('page-title').textContent = 'My Credit Card Spend';
 
   const reports = await idbGetAll('reports');
-  const allLines = await idbGetAll('lines');
+  const allLines = await idbGetAllLightLines();
   const linesByReport = {}; allLines.forEach(l => (linesByReport[l.report_id] = linesByReport[l.report_id] || []).push(l));
   const cats = await refAll('categories'); const depts = await refAll('departments'); const locs = await refAll('locations'); const sups = await refAll('suppliers');
   const users = (await idbGetAll('users')).sort((a,b)=>a.full_name.localeCompare(b.full_name));
