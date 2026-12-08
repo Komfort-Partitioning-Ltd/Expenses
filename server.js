@@ -569,6 +569,9 @@ store.initDb().then(() => {
   const HOST = process.env.HOST || (IS_RENDER ? '0.0.0.0' : '127.0.0.1');
   app.listen(PORT, HOST, () => {
     console.log(`Komfort Expenses System running on http://${HOST}:${PORT}`);
+    console.log(process.env.MICROSOFT_CLIENT_ID
+      ? `Microsoft sign-in configured (return address ${process.env.MICROSOFT_REDIRECT_URI}).`
+      : 'Microsoft sign-in NOT configured: no MICROSOFT_* settings reached the app, so nobody can sign in.');
     if (ADMIN_LOGIN_ENABLED) console.warn(`Break-glass admin sign-in is ON for "${ADMIN_LOGIN_USERNAME}" at /admin — ` +
       (setupKeyHash ? 'reachable REMOTELY with the setup key. Remove ADMIN_SETUP_KEY once Microsoft accounts are linked.'
                     : 'on this machine only. Set ADMIN_LOGIN_ENABLED=false after set-up.'));

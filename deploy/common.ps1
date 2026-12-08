@@ -18,18 +18,12 @@ function Invoke-Native {
   if ($LASTEXITCODE -ne 0) { Stop-WithError "$exe $($rest -join ' ') failed (exit code $LASTEXITCODE)." }
 }
 
-# Reads KEY=value lines from a .env file (comments and blank lines ignored, surrounding quotes removed).
+# Reads a .env file with Node's own parser (deploy\read-env.js), so checks see exactly what the app sees.
 function Read-EnvFile([string]$path) {
+  $json = (& node (Join-Path $PSScriptRoot 'read-env.js') $path) -join "`n"
+  if ($LASTEXITCODE -ne 0) { Stop-WithError "Could not read $path." }
   $cfg = @{}
-  foreach ($line in Get-Content $path) {
-    if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
-      $key = $Matches[1]; $value = $Matches[2]
-      if ($value.Length -ge 2 -and (($value[0] -eq '"' -and $value[-1] -eq '"') -or ($value[0] -eq "'" -and $value[-1] -eq "'"))) {
-        $value = $value.Substring(1, $value.Length - 2)
-      }
-      $cfg[$key] = $value
-    }
-  }
+  ($json | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cfg[$_.Name] = [string]$_.Value }
   return $cfg
 }
 

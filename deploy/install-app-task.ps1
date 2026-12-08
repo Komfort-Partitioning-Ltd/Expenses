@@ -33,6 +33,12 @@ Write-Ok 'Dependencies installed'
 $envFile = Join-Path $AppDir '.env'
 if (-not (Test-Path $envFile)) { Stop-WithError "Create $envFile first: copy .env.example to .env and fill it in." }
 $cfg = Read-EnvFile $envFile
+foreach ($line in Get-Content $envFile) {
+  # Node treats an unquoted # as the start of a comment, silently cutting the value short.
+  if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^"''\s].*)$' -and $Matches[2].Contains('#')) {
+    Write-Warn "The value of $($Matches[1]) contains '#': Node ignores everything from it onwards. Put the value in double quotes, e.g. $($Matches[1])=""..."""
+  }
+}
 $missing = @('JWT_SECRET', 'DATA_DIR', 'APP_URL', 'MICROSOFT_TENANT_ID', 'MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET', 'MICROSOFT_REDIRECT_URI') |
   Where-Object { -not $cfg[$_] }
 if ($missing) { Stop-WithError ".env is missing: $($missing -join ', ')" }
@@ -112,6 +118,14 @@ Write-Ok "Registered to start at boot as $account"
 Write-Step 'Waiting for the app to answer on this machine'
 if (Wait-ForApp -Port $port) {
   Write-Ok "Komfort Expenses is running at http://127.0.0.1:$port (local only)."
+  $signIn = $null
+  try { $signIn = Invoke-RestMethod "http://127.0.0.1:$port/api/auth/microsoft/config" -TimeoutSec 10 } catch { }
+  if (-not ($signIn -and $signIn.enabled)) {
+    Write-Warn 'But Microsoft sign-in is NOT switched on in the running app, so nobody could sign in.'
+    Write-Warn 'Run: powershell -ExecutionPolicy Bypass -File deploy\diagnose.ps1'
+    exit 1
+  }
+  Write-Ok 'Microsoft sign-in is switched on'
   Write-Host "`nNext: point the Cloudflare Tunnel at http://127.0.0.1:$port (see HOSTING.md)." -ForegroundColor Cyan
 } else {
   Write-Warn "The app did not answer within 60 seconds. Last lines of $logDir\server.log:"
