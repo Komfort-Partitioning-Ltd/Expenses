@@ -32,7 +32,7 @@ In an **elevated** PowerShell ("Run as administrator"):
 ```powershell
 git clone https://github.com/Komfort-Partitioning-Ltd/Expenses.git C:\KomfortExpenses\app
 cd C:\KomfortExpenses\app
-git checkout backup/live-before-entra      # the branch the live site runs
+git checkout entra-cloudflare-tunnel      # the branch the server runs
 npm ci
 npm test
 ```
@@ -150,7 +150,7 @@ the server's `expenses-system.db` back over Render's (Render Shell) if needed.
 
 ## 9. Afterwards
 
-- **Updates:** push to the `backup/live-before-entra` branch on GitHub, then on the server (elevated):
+- **Updates:** push to the `entra-cloudflare-tunnel` branch on GitHub, then on the server (elevated):
   `powershell -ExecutionPolicy Bypass -File deploy\update-app.ps1`. It shows what's new, takes the site
   offline for a minute or two, updates, runs the tests, and goes back to the previous version by itself
   if anything fails.
