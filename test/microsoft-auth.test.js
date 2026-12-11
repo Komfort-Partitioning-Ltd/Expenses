@@ -77,6 +77,10 @@ test('browser sign-in requires proof, is one-use, and preserves expense roles', 
 test('Android return page contains no token and still needs original proof', async t => {
   const f = await fixture(t), tx = await f.start('android');
   const response = await f.callback(tx), html = await response.text();
+  // Returns to the app automatically, with nothing secret in the link.
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get('location'), 'uk.co.komfort.expenses://microsoft-signin');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.match(html, /uk\.co\.komfort\.expenses:\/\/microsoft-signin/);
   assert.ok(!html.includes('expense-session'));
   assert.ok(!html.includes(tx.verifier));

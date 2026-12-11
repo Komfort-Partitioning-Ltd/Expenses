@@ -139,6 +139,11 @@ function installMicrosoftAuth(app, { store, session, config = configuration(), i
     }
     if (tx.error) tx.status = 'error';
     if (tx.mode === 'web') return res.redirect(`${config.origin}/#microsoft=${tx.state}`);
+    // Android: redirect straight back into the app (RFC 8252 native-app redirect). The browser
+    // follows it because it comes from the user's own sign-in tap, so nobody has to switch back
+    // by hand. The link carries no state, token or proof; the app finishes with its own proof.
+    // The page below is the fallback if a browser declines to open the app.
+    res.status(302).set('Location', 'uk.co.komfort.expenses://microsoft-signin');
     res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'");
     res.type('html').send('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Komfort Expenses</title><body style="font-family:Arial,sans-serif;padding:32px;line-height:1.6"><h1>Return to Expenses</h1><p>Continue in the app to finish signing in.</p><a href="uk.co.komfort.expenses://microsoft-signin">Open Komfort Expenses</a><p>If the app does not open, switch back to it manually.</p></body></html>');
   });
